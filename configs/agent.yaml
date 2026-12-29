@@ -1,0 +1,10 @@
+agent:
+  name: ""
+
+server:
+  address: "127.0.0.1:8080"
+
+log:
+  level: "info"
+  format: "text"
+  output: "stdout"
