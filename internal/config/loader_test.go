@@ -101,7 +101,13 @@ func TestServerEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := ServerConfig{
-		Server:   HTTPConfig{Host: "::1", Port: 65535},
+		Server: HTTPConfig{Host: "::1", Port: 65535, Mode: "release",
+			ReadTimeout:       15 * time.Second,
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			ShutdownTimeout:   10 * time.Second,
+		},
 		Database: DatabaseConfig{Host: "db", Port: 5433, Username: "user", Password: "secret", Database: "test", SSLMode: "verify-full", MaxConns: 50, MaxConnLifetime: 1 * time.Second, MaxConnIdleTime: 2 * time.Second, HealthCheckPeriod: 3 * time.Second, ConnectTimeout: 4 * time.Second},
 		Log:      LogConfig{Level: "error", Format: "json", Output: "stderr"},
 	}
@@ -187,4 +193,31 @@ func TestDatabaseDurations(t *testing.T) {
 	t.Setenv("MO_DATABASE_CONNECT_TIMEOUT", "invalid")
 	_, err = LoadServer(path)
 	requireFields(t, err, "MO_DATABASE_CONNECT_TIMEOUT")
+}
+
+func TestHTTPSettings(t *testing.T) {
+	cleanEnv(t)
+	path := writeConfig(t, `server:
+  mode: invalid
+  read_timeout: -1s
+  read_header_timeout: 0s
+  write_timeout: 0s
+  idle_timeout: 0s
+  shutdown_timeout: 0s`)
+	_, err := LoadServer(path)
+	requireFields(t, err, "server.mode", "server.read_timeout", "server.read_header_timeout", "server.write_timeout", "server.idle_timeout", "server.shutdown_timeout")
+	t.Setenv("MO_SERVER_MODE", "debug")
+	t.Setenv("MO_SERVER_READ_TIMEOUT", "9s")
+	t.Setenv("MO_SERVER_READ_HEADER_TIMEOUT", "2s")
+	t.Setenv("MO_SERVER_WRITE_TIMEOUT", "4s")
+	t.Setenv("MO_SERVER_IDLE_TIMEOUT", "3m")
+	t.Setenv("MO_SERVER_SHUTDOWN_TIMEOUT", "8s")
+	cfg, err := LoadServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := HTTPConfig{Host: "0.0.0.0", Port: 8080, Mode: "debug", ReadTimeout: 9 * time.Second, ReadHeaderTimeout: 2 * time.Second, WriteTimeout: 4 * time.Second, IdleTimeout: 3 * time.Minute, ShutdownTimeout: 8 * time.Second}
+	if cfg.Server != want {
+		t.Fatalf("unexpected HTTP settings: %+v", cfg.Server)
+	}
 }

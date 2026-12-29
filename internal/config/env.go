@@ -10,6 +10,7 @@ import (
 
 func (c *ServerConfig) applyEnv() error {
 	envString("MO_SERVER_HOST", &c.Server.Host)
+	envString("MO_SERVER_MODE", &c.Server.Mode)
 	db := &c.Database
 	envString("MO_DATABASE_HOST", &db.Host)
 	envString("MO_DATABASE_USERNAME", &db.Username)
@@ -19,6 +20,11 @@ func (c *ServerConfig) applyEnv() error {
 	c.Log.applyEnv()
 	return errors.Join(
 		envPort("MO_SERVER_PORT", &c.Server.Port),
+		envDuration("MO_SERVER_READ_TIMEOUT", &c.Server.ReadTimeout),
+		envDuration("MO_SERVER_READ_HEADER_TIMEOUT", &c.Server.ReadHeaderTimeout),
+		envDuration("MO_SERVER_WRITE_TIMEOUT", &c.Server.WriteTimeout),
+		envDuration("MO_SERVER_IDLE_TIMEOUT", &c.Server.IdleTimeout),
+		envDuration("MO_SERVER_SHUTDOWN_TIMEOUT", &c.Server.ShutdownTimeout),
 		envPort("MO_DATABASE_PORT", &db.Port),
 		envInt32("MO_DATABASE_MAX_CONNS", &db.MaxConns),
 		envInt32("MO_DATABASE_MIN_CONNS", &db.MinConns),

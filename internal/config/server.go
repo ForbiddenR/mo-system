@@ -9,8 +9,14 @@ type ServerConfig struct {
 }
 
 type HTTPConfig struct {
-	Host string `yaml:"host"`
-	Port uint16 `yaml:"port"`
+	Host              string        `yaml:"host"`
+	Port              uint16        `yaml:"port"`
+	Mode              string        `yaml:"mode"`
+	ReadTimeout       time.Duration `yaml:"read_timeout"`
+	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
+	WriteTimeout      time.Duration `yaml:"write_timeout"`
+	IdleTimeout       time.Duration `yaml:"idle_timeout"`
+	ShutdownTimeout   time.Duration `yaml:"shutdown_timeout"`
 }
 
 type DatabaseConfig struct {
@@ -31,7 +37,13 @@ type DatabaseConfig struct {
 // DefaultServerConfig returns development defaults for a local PostgreSQL instance.
 func DefaultServerConfig() ServerConfig {
 	return ServerConfig{
-		Server: HTTPConfig{Host: "0.0.0.0", Port: 8080},
+		Server: HTTPConfig{Host: "0.0.0.0", Port: 8080, Mode: "release",
+			ReadTimeout:       15 * time.Second,
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			ShutdownTimeout:   10 * time.Second,
+		},
 		Database: DatabaseConfig{
 			Host:              "127.0.0.1",
 			Port:              5432,

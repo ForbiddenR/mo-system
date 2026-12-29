@@ -30,6 +30,26 @@ func (c *HTTPConfig) Validate() error {
 	if c.Port == 0 {
 		errs = append(errs, errors.New("server.port must be in 1-65535"))
 	}
+	switch c.Mode {
+	case "release", "debug", "test":
+	default:
+		errs = append(errs, errors.New("server.mode must be release, debug or test"))
+	}
+	if c.ReadTimeout <= 0 {
+		errs = append(errs, errors.New("server.read_timeout must be positive"))
+	}
+	if c.ReadHeaderTimeout <= 0 {
+		errs = append(errs, errors.New("server.read_header_timeout must be positive"))
+	}
+	if c.WriteTimeout <= 0 {
+		errs = append(errs, errors.New("server.write_timeout must be positive"))
+	}
+	if c.IdleTimeout <= 0 {
+		errs = append(errs, errors.New("server.idle_timeout must be positive"))
+	}
+	if c.ShutdownTimeout <= 0 {
+		errs = append(errs, errors.New("server.shutdown_timeout must be positive"))
+	}
 	return errors.Join(errs...)
 }
 
