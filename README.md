@@ -25,3 +25,14 @@ curl -i http://127.0.0.1:8080/readyz
 ```
 
 启动时数据库不可用会导致进程退出。运行期间数据库不可用时，`/readyz` 返回 503，`/healthz` 仍可返回 200。按 Ctrl+C 或发送 SIGTERM 可优雅关闭服务。
+
+## 本地运行 Agent
+
+`make build` 同时生成 `bin/mo-server` 和 `bin/mo-agent`。单独启动 Agent 可使用 `make run-agent`，也可以指定配置文件和节点名。
+
+```sh
+make build-agent
+MO_AGENT_NAME=node-01 ./bin/mo-agent --config configs/agent.yaml
+```
+
+节点名称留空时使用宿主机名。当前 Agent 只执行配置加载、日志初始化和信号处理，可独立于 Server 和 PostgreSQL 启动。日志中的 Server 地址来自配置，尚未建立连接或注册节点。按 Ctrl+C 或发送 SIGTERM 可退出。
