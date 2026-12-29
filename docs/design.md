@@ -65,6 +65,7 @@ metadata:
 spec:
   runtime: kvm
   desiredState: Running
+  restartPolicy: Always
   image: ubuntu-24.04
   nodeSelector:
     region: shanghai
@@ -78,12 +79,11 @@ spec:
       memoryBytes: 8589934592
   vm:
     vcpus: 4
-    memoryBytes: 8589934592
 ```
 
 该实例配置 4 个 vCPU、8 GiB 内存和 100 GiB 磁盘。1000 毫核代表一个逻辑 CPU 的计算时间。vCPU 数量决定客户机看到的处理器数量，CPU 配额限制执行时间，独占核心需要额外的绑核和隔离策略。
 
-`requests` 用于准入和调度，`limits` 用于运行时限制。首期建议固定虚拟机内存，要求内存请求、上限和客户机配置一致。节点可分配容量要扣除宿主机预留，调度还要计入每台虚拟机的额外开销。磁盘容量与 IOPS、带宽分别管理。
+`requests` 用于准入和调度，`limits` 用于运行时限制。首期虚拟机启动内存取自 `resources.requests.memoryBytes`，该值必须大于零，且与 `resources.limits.memoryBytes` 相等。节点可分配容量要扣除宿主机预留，调度还要计入每台虚拟机的额外开销。磁盘容量与 IOPS、带宽分别管理。
 
 系统分配 UID 和资源版本。每次修改 spec 时增加 generation。Agent 上报已处理的 observedGeneration、实际阶段、IP 和错误原因。客户端不能写入绑定节点或运行状态。
 
