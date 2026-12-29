@@ -1,0 +1,167 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Isolate tests from MO_ settings inherited from the developer's shell.
+func cleanEnv(t *testing.T) {
+	t.Helper()
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "MO_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func writeConfig(t *testing.T, data string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadDefaultsAndExamples(t *testing.T) {
+	cleanEnv(t)
+	for _, path := range []string{"", "../../configs/server.yaml"} {
+		cfg, err := LoadServer(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *cfg != DefaultServerConfig() {
+			t.Errorf("unexpected server settings for %q", path)
+		}
+	}
+	want := DefaultAgentConfig()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Agent.Name = host
+	for _, path := range []string{"", "../../configs/agent.yaml"} {
+		cfg, err := LoadAgent(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *cfg != want {
+			t.Errorf("unexpected agent settings for %q", path)
+		}
+	}
+}
+
+func TestServerPrecedence(t *testing.T) {
+	cleanEnv(t)
+	path := writeConfig(t, `server: {port: 0}
+database: {password: secret, min_conns: 3}
+log: {level: debug}`)
+	t.Setenv("MO_SERVER_PORT", "9090")
+	t.Setenv("MO_DATABASE_PASSWORD", "")
+	cfg, err := LoadServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DefaultServerConfig()
+	want.Server.Port = 9090
+	want.Database.MinConns = 3
+	want.Log.Level = "debug"
+	if *cfg != want {
+		t.Fatal("wrong defaults < file < environment precedence")
+	}
+}
+
+func TestServerEnv(t *testing.T) {
+	cleanEnv(t)
+	for k, v := range map[string]string{
+		"MO_SERVER_HOST": "::1", "MO_SERVER_PORT": "65535",
+		"MO_DATABASE_HOST": "db", "MO_DATABASE_PORT": "5433",
+		"MO_DATABASE_USERNAME": "user", "MO_DATABASE_PASSWORD": "secret",
+		"MO_DATABASE_DATABASE": "test", "MO_DATABASE_SSLMODE": "verify-full",
+		"MO_DATABASE_MAX_CONNS": "50", "MO_DATABASE_MIN_CONNS": "0",
+		"MO_LOG_LEVEL": "error", "MO_LOG_FORMAT": "json", "MO_LOG_OUTPUT": "stderr",
+	} {
+		t.Setenv(k, v)
+	}
+	cfg, err := LoadServer("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ServerConfig{
+		Server:   HTTPConfig{Host: "::1", Port: 65535},
+		Database: DatabaseConfig{Host: "db", Port: 5433, Username: "user", Password: "secret", Database: "test", SSLMode: "verify-full", MaxConns: 50},
+		Log:      LogConfig{Level: "error", Format: "json", Output: "stderr"},
+	}
+	if *cfg != want {
+		t.Fatal("environment settings not applied")
+	}
+}
+
+func TestAgentEnv(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv("MO_AGENT_NAME", "worker")
+	t.Setenv("MO_SERVER_ADDRESS", "[::1]:8080")
+	t.Setenv("MO_LOG_OUTPUT", "agent.log")
+	cfg, err := LoadAgent(writeConfig(t, "agent: {name: old}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.Name != "worker" || cfg.Server.Address != "[::1]:8080" || cfg.Log.Output != "agent.log" {
+		t.Fatal("wrong agent settings")
+	}
+}
+
+func TestLoadErrors(t *testing.T) {
+	cleanEnv(t)
+	if _, err := LoadServer(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	for _, data := range []string{"", "server: [", "log: {levell: debug}", "{}\n---\n{}", "server: {port: 65536}", "database: {password: [secret]}", "database: {password: secret, max_conns: 0}"} {
+		cfg, err := LoadServer(writeConfig(t, data))
+		if err == nil || cfg != nil || strings.Contains(err.Error(), "secret") {
+			t.Error("expected a safe load error")
+		}
+	}
+	if _, err := LoadAgent(writeConfig(t, "database: {}")); err == nil {
+		t.Error("accepted server-only field")
+	}
+	t.Setenv("MO_SERVER_PORT", "65536")
+	t.Setenv("MO_DATABASE_MIN_CONNS", "invalid")
+	_, err := LoadServer("")
+	requireFields(t, err, "MO_SERVER_PORT", "MO_DATABASE_MIN_CONNS")
+}
+
+func requireFields(t *testing.T, err error, fields ...string) {
+	t.Helper()
+	for _, field := range fields {
+		if err == nil || !strings.Contains(err.Error(), field) {
+			t.Errorf("missing %s in %v", field, err)
+		}
+	}
+}
+
+func TestValidation(t *testing.T) {
+	cfg := ServerConfig{Database: DatabaseConfig{MinConns: -1}}
+	requireFields(t, cfg.Validate(), "server.host", "server.port", "database.host", "database.port", "database.username", "database.database", "database.sslmode", "database.max_conns", "database.min_conns", "log.level", "log.format", "log.output")
+	cfg = DefaultServerConfig()
+	cfg.Database.MinConns = cfg.Database.MaxConns + 1
+	requireFields(t, cfg.Validate(), "database.min_conns")
+	cleanEnv(t)
+	for _, addr := range []string{":80", "server:0", "server:65536", "-invalid:80", "localhost", "999.0.0.1:80", "bad host:80"} {
+		t.Setenv("MO_SERVER_ADDRESS", addr)
+		_, err := LoadAgent("")
+		requireFields(t, err, "server.address")
+	}
+	t.Setenv("MO_SERVER_ADDRESS", "mo-server.local:1")
+	if _, err := LoadAgent(""); err != nil {
+		t.Fatal(err)
+	}
+}
