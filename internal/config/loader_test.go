@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Isolate tests from MO_ settings inherited from the developer's shell.
@@ -87,7 +88,11 @@ func TestServerEnv(t *testing.T) {
 		"MO_DATABASE_USERNAME": "user", "MO_DATABASE_PASSWORD": "secret",
 		"MO_DATABASE_DATABASE": "test", "MO_DATABASE_SSLMODE": "verify-full",
 		"MO_DATABASE_MAX_CONNS": "50", "MO_DATABASE_MIN_CONNS": "0",
-		"MO_LOG_LEVEL": "error", "MO_LOG_FORMAT": "json", "MO_LOG_OUTPUT": "stderr",
+		"MO_DATABASE_MAX_CONN_LIFETIME":   "1s",
+		"MO_DATABASE_MAX_CONN_IDLE_TIME":  "2s",
+		"MO_DATABASE_HEALTH_CHECK_PERIOD": "3s",
+		"MO_DATABASE_CONNECT_TIMEOUT":     "4s",
+		"MO_LOG_LEVEL":                    "error", "MO_LOG_FORMAT": "json", "MO_LOG_OUTPUT": "stderr",
 	} {
 		t.Setenv(k, v)
 	}
@@ -97,7 +102,7 @@ func TestServerEnv(t *testing.T) {
 	}
 	want := ServerConfig{
 		Server:   HTTPConfig{Host: "::1", Port: 65535},
-		Database: DatabaseConfig{Host: "db", Port: 5433, Username: "user", Password: "secret", Database: "test", SSLMode: "verify-full", MaxConns: 50},
+		Database: DatabaseConfig{Host: "db", Port: 5433, Username: "user", Password: "secret", Database: "test", SSLMode: "verify-full", MaxConns: 50, MaxConnLifetime: 1 * time.Second, MaxConnIdleTime: 2 * time.Second, HealthCheckPeriod: 3 * time.Second, ConnectTimeout: 4 * time.Second},
 		Log:      LogConfig{Level: "error", Format: "json", Output: "stderr"},
 	}
 	if *cfg != want {
@@ -164,4 +169,22 @@ func TestValidation(t *testing.T) {
 	if _, err := LoadAgent(""); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestDatabaseDurations(t *testing.T) {
+	cleanEnv(t)
+	path := writeConfig(t, "database: {max_conn_lifetime: 2h, max_conn_idle_time: 10m, health_check_period: 20s, connect_timeout: 250ms}")
+	cfg, err := LoadServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := cfg.Database
+	if db.MaxConnLifetime != 2*time.Hour || db.MaxConnIdleTime != 10*time.Minute || db.HealthCheckPeriod != 20*time.Second || db.ConnectTimeout != 250*time.Millisecond {
+		t.Fatal("YAML durations not applied")
+	}
+	_, err = LoadServer(writeConfig(t, "database: {max_conn_lifetime: 0s, max_conn_idle_time: -1m, health_check_period: 0s, connect_timeout: -1s}"))
+	requireFields(t, err, "database.max_conn_lifetime", "database.max_conn_idle_time", "database.health_check_period", "database.connect_timeout")
+	t.Setenv("MO_DATABASE_CONNECT_TIMEOUT", "invalid")
+	_, err = LoadServer(path)
+	requireFields(t, err, "MO_DATABASE_CONNECT_TIMEOUT")
 }

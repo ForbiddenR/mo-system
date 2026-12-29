@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 func TestDefaults(t *testing.T) {
@@ -15,7 +16,7 @@ func TestDefaults(t *testing.T) {
 	if server.Server != (HTTPConfig{Host: "0.0.0.0", Port: 8080}) || agent.Server.Address != "127.0.0.1:8080" {
 		t.Fatal("unexpected default endpoints")
 	}
-	want := DatabaseConfig{Host: "127.0.0.1", Port: 5432, Username: "postgres", Database: "mo_system", SSLMode: "disable", MaxConns: 20, MinConns: 2}
+	want := DatabaseConfig{Host: "127.0.0.1", Port: 5432, Username: "postgres", Database: "mo_system", SSLMode: "disable", MaxConns: 20, MinConns: 2, MaxConnLifetime: time.Hour, MaxConnIdleTime: 30 * time.Minute, HealthCheckPeriod: time.Minute, ConnectTimeout: 5 * time.Second}
 	if server.Database != want {
 		t.Fatal("unexpected default database settings")
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"time"
 )
 
 func (c *ServerConfig) applyEnv() error {
@@ -21,6 +22,10 @@ func (c *ServerConfig) applyEnv() error {
 		envPort("MO_DATABASE_PORT", &db.Port),
 		envInt32("MO_DATABASE_MAX_CONNS", &db.MaxConns),
 		envInt32("MO_DATABASE_MIN_CONNS", &db.MinConns),
+		envDuration("MO_DATABASE_MAX_CONN_LIFETIME", &db.MaxConnLifetime),
+		envDuration("MO_DATABASE_MAX_CONN_IDLE_TIME", &db.MaxConnIdleTime),
+		envDuration("MO_DATABASE_HEALTH_CHECK_PERIOD", &db.HealthCheckPeriod),
+		envDuration("MO_DATABASE_CONNECT_TIMEOUT", &db.ConnectTimeout),
 	)
 }
 
@@ -65,5 +70,18 @@ func envInt32(key string, dst *int32) error {
 		return fmt.Errorf("%s must be a 32-bit decimal integer", key)
 	}
 	*dst = int32(n)
+	return nil
+}
+
+func envDuration(key string, dst *time.Duration) error {
+	value, ok := os.LookupEnv(key)
+	if !ok {
+		return nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return fmt.Errorf("%s must be a duration such as 5s or 1m", key)
+	}
+	*dst = d
 	return nil
 }

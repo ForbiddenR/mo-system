@@ -76,6 +76,18 @@ func (c *DatabaseConfig) Validate() error {
 	if c.MinConns < 0 || c.MinConns > c.MaxConns {
 		errs = append(errs, errors.New("database.min_conns must be between 0 and database.max_conns"))
 	}
+	if c.MaxConnLifetime <= 0 {
+		errs = append(errs, errors.New("database.max_conn_lifetime must be positive"))
+	}
+	if c.MaxConnIdleTime <= 0 {
+		errs = append(errs, errors.New("database.max_conn_idle_time must be positive"))
+	}
+	if c.HealthCheckPeriod <= 0 {
+		errs = append(errs, errors.New("database.health_check_period must be positive"))
+	}
+	if c.ConnectTimeout <= 0 {
+		errs = append(errs, errors.New("database.connect_timeout must be positive"))
+	}
 	return errors.Join(errs...)
 }
 
