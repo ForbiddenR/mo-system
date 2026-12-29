@@ -4,9 +4,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/ForbiddenR/mo-system/internal/api/handler"
-	"github.com/ForbiddenR/mo-system/internal/api/middleware"
-	"github.com/ForbiddenR/mo-system/internal/api/response"
+	"github.com/ForbiddenR/mo-system/internal/apiserver/handler"
+	"github.com/ForbiddenR/mo-system/internal/apiserver/middleware"
+	"github.com/ForbiddenR/mo-system/internal/apiserver/response"
 	"github.com/gin-gonic/gin"
 )
 

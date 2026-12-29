@@ -1,4 +1,4 @@
-package api
+package apiserver
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ForbiddenR/mo-system/internal/api/router"
+	"github.com/ForbiddenR/mo-system/internal/apiserver/router"
 	"github.com/ForbiddenR/mo-system/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"

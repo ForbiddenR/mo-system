@@ -141,7 +141,7 @@ cmd/
 api/v1/           对外资源类型
 proto/            Agent 通信协议
 internal/
-  api/            Gin 路由、中间件、Handler 和请求响应类型
+  apiserver/      Gin 路由、中间件、Handler 和请求响应类型
   service/        业务规则与事务
   repository/     pgx 查询和持久化
   database/       连接池初始化

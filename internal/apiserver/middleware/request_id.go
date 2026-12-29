@@ -3,7 +3,7 @@ package middleware
 import (
 	"uuid"
 
-	"github.com/ForbiddenR/mo-system/internal/api/response"
+	"github.com/ForbiddenR/mo-system/internal/apiserver/response"
 	"github.com/gin-gonic/gin"
 )
 
