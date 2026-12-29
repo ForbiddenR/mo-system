@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/ForbiddenR/mo-system/internal/api"
+	"github.com/ForbiddenR/mo-system/internal/apiserver"
 	"github.com/ForbiddenR/mo-system/internal/config"
 	"github.com/ForbiddenR/mo-system/internal/database"
 	"github.com/ForbiddenR/mo-system/internal/logger"
@@ -36,7 +36,7 @@ func run(ctx context.Context, configPath string) (err error) {
 	}
 	defer pool.Close()
 
-	server, err := api.NewServer(cfg.Server, log, pool)
+	server, err := apiserver.NewServer(cfg.Server, log, pool)
 	if err != nil {
 		return fmt.Errorf("initialize HTTP server: %w", err)
 	}
