@@ -156,6 +156,27 @@ Repository 根据所属表还原资源顶层的 `apiVersion` 和 `kind`。事件
 
 回滚至版本 2 会删除分配表及全部分配账目，保留实例表和节点表。
 
+### 事件表
+
+[迁移 004](../migrations/004_create_events.sql) 创建 `public.events`。事件名称可以重复。产生事件的组件生成 UUID v7，重试时复用同一个 UID。写入方使用 `INSERT ... ON CONFLICT (uid) DO NOTHING`，保留首次写入的内容。事件不设 `resource_version`、`generation`、`updated_at` 和 `deletion_time`。只追加由应用写入路径保证，迁移不设置阻止直接更新的触发器。
+
+- `type` 支持 Normal、Warning、Error。`source_component` 支持 apiserver、scheduler、controller、agent、runtime。未指定来源主机时 `source_host` 为空字符串。
+- `reason` 是可扩展的原因标识，和 `message` 一样必须包含非空白字符。来源组件应在发送前移除密码、令牌等敏感信息。
+- `regarding_*` 保存主要对象的 API 版本、类型、UID、名称和命名空间。事件的 `namespace` 必须与 `regarding_namespace` 相同。集群级对象使用空字符串表示命名空间。
+- `related_*` 保存次要对象的同类信息。没有次要对象时五列全部为 NULL。关联节点时五列都要填写，其中 `related_namespace` 为空字符串。两组引用均不建外键，资源删除后仍保留快照。
+
+除 UID 主键外，事件表有五个索引。列表查询按 `event_time DESC, uid DESC` 排序，补报事件按来源组件观察到的时间归位。查询某个资源的所有关联事件时使用 `regarding_uid = $1 OR related_uid = $1`。
+
+| 索引 | 用途 |
+| --- | --- |
+| `idx_events_event_time` | 全局事件列表 |
+| `idx_events_namespace` | 按命名空间查询事件 |
+| `idx_events_regarding` | 按主要对象 UID 查询事件 |
+| `idx_events_related` | 按次要对象 UID 查询事件，仅索引有次要对象的记录 |
+| `idx_events_created_at` | 供后续保留策略按入库时间清理 |
+
+回滚至版本 3 会删除事件表及全部历史事件，保留节点、实例和分配表。
+
 ## 乐观锁与事务
 
 Repository 显式更新版本和时间，不依赖触发器。每次实际持久化变更都递增 `resource_version` 并设置 `updated_at`。仅当 Spec 实际变更时递增 `generation`。只修改标签、状态或删除标记时保持 generation 不变。相同值的重复请求不增加版本。
