@@ -153,6 +153,10 @@ func TestNodeRepository(t *testing.T) {
 		t.Fatalf("expected numeric overflow, got %v", err)
 	}
 
+	if got, err := nodes.List(ctx, NodeListOptions{}); got != nil || !errors.As(err, &pgErr) || pgErr.Code != "22003" {
+		t.Fatalf("expected no partial list on overflow: %v %v", got, err)
+	}
+
 	abort := errors.New("rollback")
 	temp := &v1.Node{Metadata: v1.ObjectMeta{UID: uuid.NewV7(), Name: "temp"}}
 	err = database.WithTx(ctx, pool, func(ctx context.Context) error {
@@ -172,5 +176,161 @@ func TestNodeRepository(t *testing.T) {
 	}
 	if _, err := nodes.GetByUID(ctx, temp.Metadata.UID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("after rollback: %v", err)
+	}
+}
+
+func TestNodeLists(t *testing.T) {
+	ctx, pool := repositoryDatabase(t)
+	repo := NewNodeRepository(pool)
+	// Fixed UUIDs keep cursor order independent of insertion order.
+	_, err := pool.Exec(ctx, `INSERT INTO public.nodes(uid,name,phase,unschedulable,deletion_time,labels)
+	SELECT ('00000000-0000-7000-8000-'||lpad(i::text,12,'0'))::uuid,'node-'||i,
+	CASE WHEN i=4 THEN 'Pending' ELSE 'Ready' END,i=2,CASE WHEN i=3 THEN now() END,
+	CASE WHEN i<=5 THEN '{"region":"cn","gpu":"true"}'::jsonb ELSE '{"region":"us"}'::jsonb END
+	FROM generate_series(505,1,-1) AS i`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(ctx, `INSERT INTO public.allocations
+	(uid,namespace,name,instance_uid,instance_name,instance_generation,node_uid,node_name,cpu_milli)
+	SELECT $1,'default','allocation',$2,'vm',1,uid,name,500 FROM public.nodes WHERE name='node-5'`, uuid.NewV7(), uuid.NewV7())
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := repo.List(ctx, NodeListOptions{})
+	if err != nil || len(page) != 50 || page[0].Metadata.Name != "node-1" || page[49].Metadata.Name != "node-50" {
+		t.Fatalf("first page: %d %v", len(page), err)
+	}
+	next, err := repo.List(ctx, NodeListOptions{AfterUID: &page[49].Metadata.UID, Limit: 2})
+	if err != nil || len(next) != 2 || next[0].Metadata.Name != "node-51" || next[1].Metadata.Name != "node-52" {
+		t.Fatalf("next page: %v %v", next, err)
+	}
+	if got, err := repo.List(ctx, NodeListOptions{Limit: 501}); err != nil || len(got) != 500 {
+		t.Fatalf("capped page: %d %v", len(got), err)
+	}
+	yes, no := true, false
+	selector := map[string]string{"region": "cn"}
+	for _, tc := range []struct {
+		opts NodeListOptions
+		want string
+	}{
+		{NodeListOptions{Unschedulable: &yes}, "node-2"},
+		{NodeListOptions{Deleting: &yes}, "node-3"},
+		{NodeListOptions{Phase: v1.NodePending}, "node-4"},
+		{NodeListOptions{Phase: v1.NodeReady, Labels: selector, Unschedulable: &no, Deleting: &no, AfterUID: &page[0].Metadata.UID}, "node-5"},
+	} {
+		got, err := repo.List(ctx, tc.opts)
+		if err != nil || len(got) != 1 || got[0].Metadata.Name != tc.want {
+			t.Fatalf("want %s, got %d nodes: %v", tc.want, len(got), err)
+		}
+	}
+	if got, err := repo.List(ctx, NodeListOptions{Labels: map[string]string{"region": "' OR true --"}}); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty list: %#v %v", got, err)
+	}
+	all, err := repo.ListSchedulable(ctx, nil)
+	if err != nil || len(all) != 502 {
+		t.Fatalf("all candidates: %d %v", len(all), err)
+	}
+	got, err := repo.ListSchedulable(ctx, selector)
+	if err != nil || !reflect.DeepEqual(got, []v1.Node{page[0], page[4]}) || got[1].Status.Resources.Allocated.CPUMilli != 500 {
+		t.Fatalf("filtered candidates: %+v %v", got, err)
+	}
+	selector["gpu"] = "false"
+	if got, err := repo.ListSchedulable(ctx, selector); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty candidates: %#v %v", got, err)
+	}
+}
+
+func TestNodeLockRequiresTransaction(t *testing.T) {
+	if _, err := NewNodeRepository(nil).GetByUIDForUpdate(t.Context(), uuid.NewV7()); !errors.Is(err, ErrTransactionRequired) {
+		t.Fatal(err)
+	}
+}
+
+func TestNodeLockRefreshesAllocations(t *testing.T) {
+	ctx, pool := repositoryDatabase(t)
+	repo := NewNodeRepository(pool)
+	uid := uuid.NewV7()
+	if _, err := repo.Create(ctx, &v1.Node{Metadata: v1.ObjectMeta{UID: uid, Name: "node"}}); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(ctx)
+	writeCtx := database.ContextWithTx(ctx, writer)
+	if _, err := repo.GetByUIDForUpdate(writeCtx, uuid.NewV7()); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := repo.GetByUIDForUpdate(writeCtx, uid); err != nil {
+		t.Fatal(err)
+	}
+	_, err = writer.Exec(ctx, `INSERT INTO public.allocations
+	(uid,namespace,name,instance_uid,instance_name,instance_generation,node_uid,node_name,cpu_milli)
+	VALUES ($1,'default','allocation',$2,'vm',1,$3,'node',750)`, uuid.NewV7(), uuid.NewV7(), uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerPID := int32(reader.Conn().PgConn().PID())
+	writerPID := int32(writer.Conn().PgConn().PID())
+	type result struct {
+		node *v1.Node
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := repo.GetByUIDForUpdate(database.ContextWithTx(ctx, reader), uid)
+		_ = reader.Rollback(ctx)
+		done <- result{n, err}
+	}()
+	// Confirm the lock wait before committing, without assuming a scheduling delay.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case r := <-done:
+			t.Fatalf("reader returned before commit: %+v", r)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+		var blocked bool
+		if err := pool.QueryRow(ctx, "SELECT $1::int = ANY(pg_blocking_pids($2))", writerPID, readerPID).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+	}
+	if err := writer.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil || r.node.Status.Resources.Allocated.CPUMilli != 750 {
+		t.Fatalf("after lock wait: %+v %v", r.node, r.err)
+	}
+}
+
+func TestNodeListErrors(t *testing.T) {
+	ctx, pool := repositoryDatabase(t)
+	repo := NewNodeRepository(pool)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := repo.List(canceled, NodeListOptions{}); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled query: %v %v", got, err)
+	}
+	// A JSON object can pass the table constraint but fail map[string]string decoding.
+	_, err := pool.Exec(ctx, `INSERT INTO public.nodes(uid,name,labels) VALUES ($1,'broken','{"region":1}')`, uuid.NewV7())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := repo.List(ctx, NodeListOptions{}); got != nil || err == nil {
+		t.Fatalf("invalid labels: %v %v", got, err)
 	}
 }

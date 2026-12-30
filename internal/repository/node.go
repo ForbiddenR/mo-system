@@ -107,3 +107,92 @@ func scanNode(row pgx.Row) (*v1.Node, error) {
 	}
 	return n, nil
 }
+
+// NodeListOptions combines filters with AND. Nil flags and empty labels do not filter.
+type NodeListOptions struct {
+	Phase         v1.NodePhase
+	Unschedulable *bool
+	Labels        map[string]string
+	Deleting      *bool
+	AfterUID      *uuid.UUID
+	Limit         int // Defaults to 50 for non-positive values, capped at 500.
+}
+
+// List returns nodes in ascending UID order, excluding the cursor itself.
+func (r *NodeRepository) List(ctx context.Context, opts NodeListOptions) ([]v1.Node, error) {
+	query := selectNodeSQL + " WHERE TRUE"
+	var args []any
+	bind := func(value any) string {
+		args = append(args, value)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if opts.Phase != "" {
+		query += " AND n.phase = " + bind(opts.Phase)
+	}
+	if opts.Unschedulable != nil {
+		query += " AND n.unschedulable = " + bind(*opts.Unschedulable)
+	}
+	if len(opts.Labels) > 0 {
+		query += " AND n.labels @> " + bind(opts.Labels) + "::jsonb"
+	}
+	if opts.Deleting != nil {
+		if *opts.Deleting {
+			query += " AND n.deletion_time IS NOT NULL"
+		} else {
+			query += " AND n.deletion_time IS NULL"
+		}
+	}
+	if opts.AfterUID != nil {
+		query += " AND n.uid > " + bind(*opts.AfterUID)
+	}
+	if opts.Limit <= 0 {
+		opts.Limit = 50
+	}
+	query += " ORDER BY n.uid ASC LIMIT " + bind(min(opts.Limit, 500))
+	return scanNodes(database.Executor(ctx, r.db).Query(ctx, query, args...))
+}
+
+// ListSchedulable returns all SQL candidates. The scheduler must still check
+// conditions, heartbeat freshness, runtime compatibility and available capacity.
+func (r *NodeRepository) ListSchedulable(ctx context.Context, selector map[string]string) ([]v1.Node, error) {
+	query := selectNodeSQL + " WHERE n.phase = 'Ready' AND n.unschedulable = FALSE AND n.deletion_time IS NULL"
+	var args []any
+	if len(selector) > 0 {
+		query += " AND n.labels @> $1::jsonb"
+		args = append(args, selector)
+	}
+	return scanNodes(database.Executor(ctx, r.db).Query(ctx, query+" ORDER BY n.uid ASC", args...))
+}
+
+func scanNodes(rows pgx.Rows, err error) ([]v1.Node, error) {
+	if err != nil {
+		return nil, translateError(err)
+	}
+	defer rows.Close()
+	nodes := make([]v1.Node, 0)
+	for rows.Next() {
+		node, err := scanNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, *node)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateError(err)
+	}
+	return nodes, nil
+}
+
+// GetByUIDForUpdate locks the node until the caller's transaction ends.
+func (r *NodeRepository) GetByUIDForUpdate(ctx context.Context, uid uuid.UUID) (*v1.Node, error) {
+	tx, ok := database.TxFromContext(ctx)
+	if !ok {
+		return nil, ErrTransactionRequired
+	}
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, "SELECT uid FROM public.nodes WHERE uid = $1 FOR UPDATE", uid).Scan(&locked); err != nil {
+		return nil, translateError(err)
+	}
+	// At READ COMMITTED a separate statement sees allocations committed during the wait.
+	return r.GetByUID(ctx, locked)
+}
