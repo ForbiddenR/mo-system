@@ -30,7 +30,7 @@ curl -i http://127.0.0.1:8080/readyz
 
 ## 数据库迁移
 
-`make migrate-status` 查看版本，`make migrate-up` 升级到当前构建内嵌的最新版本。两个目标均使用 `configs/server.yaml`，支持相同的环境变量覆盖。Server 启动时只检查版本，过旧或过新都会退出。尚无 SQL 脚本时版本为 0，执行 `up` 不会建表。
+`make migrate-status` 查看版本，`make migrate-up` 升级到当前构建内嵌的最新版本。两个目标均使用 `configs/server.yaml`，支持相同的环境变量覆盖。Server 启动时只检查版本，过旧或过新都会退出。新库从版本 0 开始，迁移 001 创建 `public.nodes`。首次启动 Server 前请先执行 `up`。
 
 `make migrate-down` 显式回滚一步，可能删除数据。执行前请核对目标库和回滚 SQL。详见[迁移规范](docs/database.md#迁移机制)。
 

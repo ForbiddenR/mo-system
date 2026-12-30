@@ -10,6 +10,7 @@ import (
 
 	"github.com/ForbiddenR/mo-system/internal/config"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestMigrationNumbers(t *testing.T) {
@@ -27,36 +28,41 @@ func TestMigrationNumbers(t *testing.T) {
 	}
 }
 
-// The opt-in integration test runs all DDL in a newly created, isolated database.
-func TestPostgresMigrations(t *testing.T) {
+func migrationDatabase(t *testing.T) (context.Context, config.DatabaseConfig, *pgxpool.Pool) {
+	t.Helper()
 	socket := os.Getenv("MO_TEST_PG_SOCKET")
 	if socket == "" {
 		t.Skip("MO_TEST_PG_SOCKET not set")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	cfg := config.DefaultServerConfig().Database
 	cfg.Host, cfg.Database, cfg.MinConns = socket, "postgres", 0
 	admin, err := NewPostgres(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close()
+	t.Cleanup(admin.Close)
 	cfg.Database = "mo_test_" + uuid.NewV7().String()
 	name := pgx.Identifier{cfg.Database}.Sanitize()
 	if _, err = admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if _, err := admin.Exec(context.Background(), "DROP DATABASE "+name); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	pool, err := NewPostgres(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
+	return ctx, cfg, pool
+}
+
+func TestPostgresMigrations(t *testing.T) {
+	ctx, cfg, pool := migrationDatabase(t)
 	files := fstest.MapFS{
 		"001_probe.sql": {Data: []byte("CREATE TABLE probe (id integer);\n---- create above / drop below ----\nDROP TABLE probe;")},
 		"002_add.sql":   {Data: []byte("INSERT INTO probe VALUES (1);\n---- create above / drop below ----\nDELETE FROM probe;")},

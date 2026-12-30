@@ -1,6 +1,6 @@
 # PostgreSQL 持久化设计
 
-本规范适用于 [系统设计](design.md#存储与并发) 中的四类核心资源。字段语义以 [api/v1](../api/v1/) 中的 Go 模型为准。本文记录映射和约束，具体 DDL 由后续迁移脚本维护。下文 SQL 仅用于说明并发和唯一性规则。
+本规范适用于 [系统设计](design.md#存储与并发) 中的四类核心资源。字段语义以 [api/v1](../api/v1/) 中的 Go 模型为准。本文记录映射和约束，具体 DDL 由迁移脚本维护。下文 SQL 仅用于说明并发和唯一性规则。
 
 ## 表与作用域
 
@@ -58,7 +58,7 @@ Repository 根据所属表还原资源顶层的 `apiVersion` 和 `kind`。事件
 
 ## 资源字段与账目
 
-对可筛选、聚合和约束的数值使用独立列。每组 [ResourceList](../api/v1/resource.go) 展开为四个 `BIGINT` 字段，默认 0，持久化值不得为负数。
+对可筛选、聚合和约束的数值使用独立列。每组 [ResourceList](../api/v1/resource.go) 展开为四个 `BIGINT` 字段，普通资源列默认 0，持久化值不得为负数。
 
 | Go 字段 | 列名后缀 | 单位 |
 | --- | --- | --- |
@@ -77,7 +77,7 @@ Repository 根据所属表还原资源顶层的 `apiVersion` 和 `kind`。事件
 
 **有效 Allocation 是分配账目的唯一依据。** 同一节点的 `Reserved`、`Bound`、`Releasing` 都计入占用。只有 `Released` 排除在汇总之外。未知状态或汇总溢出时停止本次分配并返回错误。
 
-- `Allocatable = Capacity - Reserved`。这里的 Reserved 指宿主机预留。具体采用查询计算还是生成列，在设计 nodes 表时确定。
+- `Allocatable = max(Capacity - Reserved, 0)`。节点的四个 `allocatable_*` 字段均为存储生成列。宿主机容量降至预留量以下时仍可上报真实容量，对应的可分配总量归零。
 - `Allocated = SUM(有效分配记录的资源量)`。按 `node_uid` 筛选。空集合按 0 处理，PostgreSQL 的 `SUM(BIGINT)` 返回 `NUMERIC`，转换到 Go 的 `int64` 前要检查范围。
 - `Available = Allocatable - Allocated`。差值可以为负，表示资源缺口。节点表不持久化 Allocated 或 Available。Usage 只表示实测用量。
 
@@ -93,6 +93,21 @@ Repository 根据所属表还原资源顶层的 `apiVersion` 和 `kind`。事件
 | `events` | `type`、`reason`、`message`、`event_time`、`source_component`、`source_host`、`regarding_uid`、`related_uid` | 保存主、次资源引用快照，包含版本、类型、名称和命名空间。次引用可空 |
 
 按 `runtime` 将 `runtime_config` 解码为对应的 VM、Container 或 Process 配置。KVM 和 Firecracker 使用 VM 配置。事件发生时间 `event_time` 与入库时间 `created_at` 分开记录，事件查询按 `event_time` 和 `uid` 稳定排序。
+
+### 节点表
+
+[迁移 001](../migrations/001_create_nodes.sql) 创建 `public.nodes`。新节点默认处于 `Pending`，允许的其他阶段为 `Ready`、`NotReady` 和 `Unknown`。`unschedulable` 默认为 false，首次心跳前 `last_heartbeat_time` 为空。数据库检查 JSONB 顶层类型，标签、注解和系统信息默认为空对象，地址、运行时和条件默认为空数组。
+
+除 UID 主键外，节点表有四个索引。
+
+| 索引 | 用途 |
+| --- | --- |
+| `uk_nodes_name` | 保证节点名称唯一，包括正在删除的节点 |
+| `idx_nodes_schedulable` | 按 UID 索引处于 Ready、未禁止调度且未标记删除的节点。调度时还需检查健康条件、运行时和剩余资源 |
+| `idx_nodes_last_heartbeat_time` | 按心跳时间筛选未标记删除的节点 |
+| `idx_nodes_labels` | 使用 GIN 支持标签包含查询，如 `labels @> '{"region":"cn"}'::jsonb`，也支持键存在查询 |
+
+回滚至版本 0 会删除节点表及其数据。
 
 ## 乐观锁与事务
 
