@@ -35,6 +35,15 @@ func run(ctx context.Context, configPath string) (err error) {
 		return fmt.Errorf("initialize database: %w", err)
 	}
 	defer pool.Close()
+	checkCtx, cancel := context.WithTimeout(ctx, cfg.Database.ConnectTimeout)
+	err = database.CheckSchema(checkCtx, pool)
+	cancel()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
+		return fmt.Errorf("check database schema: %w", err)
+	}
 
 	server, err := apiserver.NewServer(cfg.Server, log, pool)
 	if err != nil {

@@ -109,6 +109,8 @@ spec:
 
 ## 存储与并发
 
+字段映射、资源账目和事务规则见[数据库设计规范](database.md)。
+
 建议使用 `nodes`、`instances`、`allocations`、`events` 四张核心表。名称、状态、版本、节点 ID 和资源计数使用可索引的类型化列，标签及运行时扩展配置使用 JSONB。
 
 - 使用 `pgxpool.Pool` 管理连接，跨表更新通过 `pgx.BeginFunc` 执行。事务内所有 Repository 方法共用同一个 `pgx.Tx`。
@@ -137,6 +139,7 @@ spec:
 cmd/
   server/         控制平面入口
   agent/          节点入口
+  migrate/        数据库迁移入口
   computectl/     命令行入口
 api/v1/           对外资源类型
 proto/            Agent 通信协议
