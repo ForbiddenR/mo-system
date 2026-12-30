@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"testing/fstest"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/ForbiddenR/mo-system/internal/config"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -118,5 +120,33 @@ func TestPostgresMigrations(t *testing.T) {
 	check("goto", 0, 0)
 	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.probe') IS NOT NULL").Scan(&exists); err != nil || exists {
 		t.Fatal("rollback failed", err)
+	}
+}
+
+func migrationChecks(t *testing.T) (context.Context, *pgxpool.Pool, func(int32), func(string, ...any)) {
+	t.Helper()
+	ctx, cfg, pool := migrationDatabase(t)
+	migrate := func(target int32) {
+		t.Helper()
+		v, err := Migrate(ctx, cfg, "goto", target)
+		if err != nil || v.Current != target {
+			t.Fatalf("goto %d: %+v %v", target, v, err)
+		}
+	}
+	check := func(query string, args ...any) {
+		t.Helper()
+		var ok bool
+		if err := pool.QueryRow(ctx, query, args...).Scan(&ok); err != nil || !ok {
+			t.Fatalf("%s: ok=%v err=%v", query, ok, err)
+		}
+	}
+	return ctx, pool, migrate, check
+}
+
+func requireConstraint(t *testing.T, err error, want string) {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.ConstraintName != want {
+		t.Fatalf("expected constraint %s, got %v", want, err)
 	}
 }

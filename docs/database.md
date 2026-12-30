@@ -109,6 +109,26 @@ Repository 根据所属表还原资源顶层的 `apiVersion` 和 `kind`。事件
 
 回滚至版本 0 会删除节点表及其数据。
 
+### 实例表
+
+[迁移 002](../migrations/002_create_instances.sql) 创建 `public.instances`。实例名在命名空间内唯一，标记删除后仍占用名称。新实例默认为 `Pending`，`observed_generation` 从 0 开始且不能超过 `generation`。运行时、期望状态和重启策略由调用方显式提供。除 process 外均要求非空镜像引用。数据库校验 JSONB 顶层类型，运行时配置内部字段由 Go 模型校验。
+
+`node_uid` 与 `node_name` 只表示当前绑定，未绑定时均为 NULL。绑定时两者必须同时写入，`node_uid` 外键禁止物理删除仍有绑定的节点。绑定事务从锁定的节点读取名称，确保 UID 和名称一致。实例解绑时同时清空两列。
+
+一次资源分配对应一条 Allocation，直接关联实例和节点。分配阶段变化更新同一条记录。释放后再次分配会创建新记录，即使回到同一节点。更新实例标签或上报运行状态不会创建分配记录。
+
+除 UID 主键外，实例表有五个索引。
+
+| 索引 | 用途 |
+| --- | --- |
+| `uk_instances_namespace_name` | 保证命名空间内名称唯一 |
+| `idx_instances_node_uid` | 查询指定节点当前绑定的实例 |
+| `idx_instances_phase` | 按实际阶段筛选实例 |
+| `idx_instances_schedulable` | 按创建时间和 UID 查询期望运行、尚未绑定且未标记删除的实例 |
+| `idx_instances_labels` | 使用 GIN 筛选实例标签 |
+
+回滚至版本 1 会删除实例表及其数据，保留节点表。
+
 ## 乐观锁与事务
 
 Repository 显式更新版本和时间，不依赖触发器。每次实际持久化变更都递增 `resource_version` 并设置 `updated_at`。仅当 Spec 实际变更时递增 `generation`。只修改标签、状态或删除标记时保持 generation 不变。相同值的重复请求不增加版本。

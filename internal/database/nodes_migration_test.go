@@ -1,29 +1,12 @@
 package database
 
 import (
-	"errors"
 	"testing"
 	"uuid"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestNodesMigration(t *testing.T) {
-	ctx, cfg, pool := migrationDatabase(t)
-	migrate := func(target int32) {
-		t.Helper()
-		v, err := Migrate(ctx, cfg, "goto", target)
-		if err != nil || v.Current != target {
-			t.Fatalf("goto %d: %+v %v", target, v, err)
-		}
-	}
-	check := func(query string, args ...any) {
-		t.Helper()
-		var ok bool
-		if err := pool.QueryRow(ctx, query, args...).Scan(&ok); err != nil || !ok {
-			t.Fatalf("%s: ok=%v err=%v", query, ok, err)
-		}
-	}
+	ctx, pool, migrate, check := migrationChecks(t)
 	migrate(1)
 	check(`SELECT obj_description('public.nodes'::regclass,'pg_class') IS NOT NULL
     AND bool_and(col_description(attrelid,attnum) IS NOT NULL)
@@ -47,7 +30,7 @@ func TestNodesMigration(t *testing.T) {
 		check("UPDATE public.nodes SET " + capacity + "=1 RETURNING " + allocatable + "=0")
 		for _, col := range []string{capacity, reserved, usage} {
 			_, err := pool.Exec(ctx, "UPDATE public.nodes SET "+col+"=-1")
-			requireNodeConstraint(t, err, "ck_nodes_"+col)
+			requireConstraint(t, err, "ck_nodes_"+col)
 		}
 	}
 	for col, value := range map[string]string{
@@ -56,21 +39,13 @@ func TestNodesMigration(t *testing.T) {
 		"addresses": "'{}'", "conditions": "'{}'", "runtimes": "'{}'",
 	} {
 		_, err := pool.Exec(ctx, "UPDATE public.nodes SET "+col+"="+value)
-		requireNodeConstraint(t, err, "ck_nodes_"+col)
+		requireConstraint(t, err, "ck_nodes_"+col)
 	}
 	check(`UPDATE public.nodes SET labels='{"region":"cn","gpu":"true"}',phase='Ready'
     RETURNING labels @> '{"region":"cn"}' AND labels ? 'gpu'`)
 	check("UPDATE public.nodes SET deletion_time=now() RETURNING deletion_time IS NOT NULL")
 	_, err := pool.Exec(ctx, "INSERT INTO public.nodes(uid,name) VALUES ($1,'node-01')", uuid.NewV7().String())
-	requireNodeConstraint(t, err, "uk_nodes_name")
+	requireConstraint(t, err, "uk_nodes_name")
 	migrate(0)
 	check("SELECT to_regclass('public.nodes') IS NULL")
-}
-
-func requireNodeConstraint(t *testing.T, err error, want string) {
-	t.Helper()
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.ConstraintName != want {
-		t.Fatalf("expected constraint %s, got %v", want, err)
-	}
 }
