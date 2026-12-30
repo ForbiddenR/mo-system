@@ -224,6 +224,25 @@ WHERE phase IN ('Reserved', 'Bound', 'Releasing');
 - 构造函数接收 [database.DBTX](../internal/database/dbtx.go)。启动时传入连接池，Repository 可跨请求复用。每次操作用 `database.Executor(ctx, r.db)` 选择执行器，有事务时使用当前事务，否则使用连接池。禁止将请求的事务写入共享 Repository 字段。
 - 所有数据库调用传递 `context.Context`。在 `internal/repository/` 下按资源划分 `node.go`、`instance.go`、`allocation.go`、`event.go`，公共错误和扫描逻辑按需放入 `errors.go`、`scan.go`。
 
+### Repository 错误处理
+
+[公共错误](../internal/repository/errors.go) 使用 `errors.Is` 判断。包内的 `translateError` 保留原始错误链，可用 `errors.As` 获取 `*pgconn.PgError` 和约束名称。未识别的错误、取消和超时原样返回。数据库错误详情不得直接返回给 HTTP 客户端。
+
+| 来源 | Repository 错误 |
+| --- | --- |
+| 单行查询无结果（`pgx.ErrNoRows`） | `ErrNotFound` |
+| 唯一约束 23505 | `ErrAlreadyExists` |
+| 外键约束 23503 | `ErrForeignKeyViolation` |
+| 非空约束 23502、检查约束 23514 | `ErrConstraintViolation` |
+| 死锁 40P01 | `ErrDeadlock` |
+| 序列化失败 40001 | `ErrSerializationFailure` |
+| 版本校验失败，由写入方法判断 | `ErrConflict` |
+| 需要事务但上下文中没有事务，由调用方法判断 | `ErrTransactionRequired` |
+
+条件更新应先区分版本冲突、资源不存在和内容未变化，再处理无返回行的结果。幂等追加事件时重复 UID 由 SQL 忽略。
+
+Service 可对最外层事务返回的错误调用 `repository.IsRetryable`。它只识别死锁和序列化失败，也能识别提交阶段直接返回的 PostgreSQL 错误。取消或超时优先于重试。Repository 不执行重试，Service 需要检查请求上下文和操作的幂等性，再决定是否重试整个事务。
+
 ### 通过 Context 传递事务
 
 Service 使用 [WithTx 或 WithTxOptions](../internal/database/transaction.go) 管理事务。回调接收携带 `pgx.Tx` 的 `context.Context`。所有参与调用都必须传递回调中的 ctx 或其派生上下文。使用外层原始 ctx 或 `context.Background()` 会绕开事务。
