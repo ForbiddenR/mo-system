@@ -221,8 +221,17 @@ WHERE phase IN ('Reserved', 'Bound', 'Releasing');
 ## Repository 约定
 
 - 使用 pgx/v5 原生参数化 SQL，查询显式列出字段。Repository 负责类型映射和持久化，统一区分不存在、版本冲突与唯一键冲突。
-- 构造函数接收 [database.DBTX](../internal/database/dbtx.go)。单表普通查询可传入连接池。跨 Repository 更新由 Service 使用 [WithTx 或 WithTxOptions](../internal/database/transaction.go) 管理，所有参与者共享同一个 `pgx.Tx`。
+- 构造函数接收 [database.DBTX](../internal/database/dbtx.go)。启动时传入连接池，Repository 可跨请求复用。每次操作用 `database.Executor(ctx, r.db)` 选择执行器，有事务时使用当前事务，否则使用连接池。禁止将请求的事务写入共享 Repository 字段。
 - 所有数据库调用传递 `context.Context`。在 `internal/repository/` 下按资源划分 `node.go`、`instance.go`、`allocation.go`、`event.go`，公共错误和扫描逻辑按需放入 `errors.go`、`scan.go`。
+
+### 通过 Context 传递事务
+
+Service 使用 [WithTx 或 WithTxOptions](../internal/database/transaction.go) 管理事务。回调接收携带 `pgx.Tx` 的 `context.Context`。所有参与调用都必须传递回调中的 ctx 或其派生上下文。使用外层原始 ctx 或 `context.Background()` 会绕开事务。
+
+- 嵌套调用 `WithTx` 复用当前事务，不创建保存点。只有最外层负责提交或回滚。内层错误必须逐层返回，吞掉业务错误可能导致外层提交。
+- 隔离级别、读写模式等选项由最外层 `WithTxOptions` 指定。嵌套调用传入非零选项会返回错误。
+- 需要持有行锁的操作先用 `database.TxFromContext(ctx)` 检查事务，缺少事务时返回错误。不要通过连接池执行独立的 `SELECT ... FOR UPDATE`。
+- 同一事务内串行执行数据库操作。回调结束后禁止继续使用事务上下文。事务期间不调用外部网络服务。
 
 ## 迁移机制
 

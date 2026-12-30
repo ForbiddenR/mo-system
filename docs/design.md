@@ -113,7 +113,7 @@ spec:
 
 建议使用 `nodes`、`instances`、`allocations`、`events` 四张核心表。名称、状态、版本、节点 ID 和资源计数使用可索引的类型化列，标签及运行时扩展配置使用 JSONB。
 
-- 使用 `pgxpool.Pool` 管理连接，跨表更新通过 `pgx.BeginFunc` 执行。事务内所有 Repository 方法共用同一个 `pgx.Tx`。
+- 使用 `pgxpool.Pool` 管理连接，Service 通过 `database.WithTx` 或 `database.WithTxOptions` 划定事务边界。Repository 使用回调传入的 `context.Context` 取得同一个 `pgx.Tx`。
 - 用 `resource_version` 做乐观锁，更新冲突返回 HTTP 409。对实例 UID 建立唯一的有效分配约束，避免重复扣减。
 - 多个调度工作线程可以用 `FOR UPDATE SKIP LOCKED` 领取任务。所有修改节点资源的路径都要持有对应节点行锁，并在锁内复核可分配量。
 

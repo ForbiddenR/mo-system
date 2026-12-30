@@ -87,18 +87,26 @@ func TestPostgresTransactions(t *testing.T) {
 	if _, err := pool.Exec(ctx, "CREATE TEMP TABLE mo_tx_test (id integer)"); err != nil {
 		t.Fatal(err)
 	}
-	if err := WithTx(ctx, pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "INSERT INTO mo_tx_test VALUES ($1)", 1)
+	if err := WithTx(ctx, pool, func(ctx context.Context) error {
+		_, err := Executor(ctx, pool).Exec(ctx, "INSERT INTO mo_tx_test VALUES ($1)", 1)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	abort := errors.New("rollback requested")
-	err = WithTx(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "INSERT INTO mo_tx_test VALUES (2)"); err != nil {
+	err = WithTx(ctx, pool, func(ctx context.Context) error {
+		if _, err := Executor(ctx, pool).Exec(ctx, "INSERT INTO mo_tx_test VALUES (2)"); err != nil {
 			return err
 		}
-		return abort
+		return WithTx(ctx, pool, func(inner context.Context) error {
+			if Executor(inner, pool) != Executor(ctx, pool) {
+				return errors.New("nested call changed transaction")
+			}
+			if _, err := Executor(inner, pool).Exec(inner, "INSERT INTO mo_tx_test VALUES (3)"); err != nil {
+				return err
+			}
+			return abort
+		})
 	})
 	if !errors.Is(err, abort) {
 		t.Fatalf("rollback error: %v", err)
@@ -106,8 +114,8 @@ func TestPostgresTransactions(t *testing.T) {
 	opts := pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly}
 	var iso, readOnly string
 	var count int
-	err = WithTxOptions(ctx, pool, opts, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only'), count(*) FROM mo_tx_test").Scan(&iso, &readOnly, &count)
+	err = WithTxOptions(ctx, pool, opts, func(ctx context.Context) error {
+		return Executor(ctx, pool).QueryRow(ctx, "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only'), count(*) FROM mo_tx_test").Scan(&iso, &readOnly, &count)
 	})
 	if err != nil {
 		t.Fatal(err)
