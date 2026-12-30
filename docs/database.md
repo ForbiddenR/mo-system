@@ -129,6 +129,33 @@ Repository 根据所属表还原资源顶层的 `apiVersion` 和 `kind`。事件
 
 回滚至版本 1 会删除实例表及其数据，保留节点表。
 
+### 资源分配表
+
+[迁移 003](../migrations/003_create_allocations.sql) 创建 `public.allocations`。每次分配使用新的 UID，名称在实例所属命名空间内唯一，已释放记录仍占用原名称。`instance_generation` 表示分配对应的实例配置版本，`generation` 表示分配自身的配置版本。
+
+| 阶段 | 时间约束 | 计入节点占用 |
+| --- | --- | --- |
+| Reserved | 默认阶段，记录预留时间，尚未绑定 | 是 |
+| Bound | 必须记录绑定时间 | 是 |
+| Releasing | 保留已有绑定时间，未完成绑定时可为空 | 是 |
+| Released | 必须记录释放时间，保留已有绑定时间 | 否 |
+
+所有记录均有 `reserved_at`。只有 Released 可以填写 `released_at`。绑定时间不得早于预留时间，释放时间不得早于预留时间和已有的绑定时间。标记删除不会释放资源。数据库检查单行状态和时间，后续 Service 负责限制状态流转，禁止重新激活 Released 记录。
+
+`instance_uid` 和 `node_uid` 直接标识分配涉及的实例和节点。两列不建外键，以便物理删除后仍能按原 UID 查询名称、命名空间和分配历史。后续分配事务须锁定并核实实例和节点，删除事务须检查有效分配。直接写入数据库可能产生孤立记录。
+
+除 UID 主键外，分配表有五个索引。
+
+| 索引 | 用途 |
+| --- | --- |
+| `uk_allocations_namespace_name` | 保证命名空间内分配名称唯一 |
+| `uk_allocations_active_instance` | 限制同一实例最多一条有效分配 |
+| `idx_allocations_active_node` | 按节点汇总有效分配 |
+| `idx_allocations_instance_history` | 按实例查询全部分配，按预留时间和 UID 倒序排列 |
+| `idx_allocations_node_history` | 按节点查询全部分配，排序同上 |
+
+回滚至版本 2 会删除分配表及全部分配账目，保留实例表和节点表。
+
 ## 乐观锁与事务
 
 Repository 显式更新版本和时间，不依赖触发器。每次实际持久化变更都递增 `resource_version` 并设置 `updated_at`。仅当 Spec 实际变更时递增 `generation`。只修改标签、状态或删除标记时保持 generation 不变。相同值的重复请求不增加版本。
