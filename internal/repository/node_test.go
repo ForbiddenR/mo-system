@@ -334,3 +334,218 @@ func TestNodeListErrors(t *testing.T) {
 		t.Fatalf("invalid labels: %v %v", got, err)
 	}
 }
+
+func TestNodeUpdatesRequireTransaction(t *testing.T) {
+	ctx, repo, uid := t.Context(), NewNodeRepository(nil), uuid.NewV7()
+	_, specErr := repo.UpdateSpec(ctx, uid, 1, v1.NodeSpec{})
+	_, statusErr := repo.UpdateStatus(ctx, uid, 1, v1.NodeStatus{})
+	_, metaErr := repo.UpdateMetadata(ctx, uid, 1, nil, nil)
+	heartbeatErr := repo.UpdateHeartbeat(ctx, uid, 1, time.Now())
+	for _, err := range []error{specErr, statusErr, metaErr, heartbeatErr} {
+		if !errors.Is(err, ErrTransactionRequired) {
+			t.Fatalf("expected transaction error, got %v", err)
+		}
+	}
+}
+
+func TestNodeUpdates(t *testing.T) {
+	ctx, pool := repositoryDatabase(t)
+	repo := NewNodeRepository(pool)
+	uid := uuid.NewV7()
+	stamp := time.Date(2026, 1, 1, 9, 0, 0, 123456100, time.FixedZone("UTC+8", 8*3600))
+	_, err := repo.Create(ctx, &v1.Node{Metadata: v1.ObjectMeta{UID: uid, Name: "node", Labels: map[string]string{"old": "value"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	tc := database.ContextWithTx(ctx, tx)
+	verify := func(node *v1.Node, err error, version, generation int64) {
+		t.Helper()
+		if err != nil || node.Metadata.ResourceVersion != version || node.Metadata.Generation != generation {
+			t.Fatalf("want version %d generation %d, got %+v, %v", version, generation, node, err)
+		}
+	}
+	if err := repo.UpdateHeartbeat(tc, uid, 1, stamp); err != nil {
+		t.Fatal(err)
+	}
+	for _, beat := range []time.Time{stamp, stamp.Add(500 * time.Nanosecond), stamp.Add(-time.Hour)} {
+		if err := repo.UpdateHeartbeat(tc, uid, 2, beat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := stamp.Add(time.Minute)
+	if err := repo.UpdateHeartbeat(tc, uid, 2, later); err != nil {
+		t.Fatal(err)
+	}
+	status := v1.NodeStatus{
+		Phase: v1.NodeReady, LastHeartbeatTime: &stamp,
+		Addresses:  []v1.NodeAddress{{Type: v1.NodeHostName, Address: "host"}},
+		NodeInfo:   v1.NodeSystemInfo{Architecture: "amd64"},
+		Runtimes:   []v1.RuntimeInfo{{Type: v1.RuntimeKVM, Ready: true}},
+		Conditions: []v1.NodeCondition{{Type: v1.NodeConditionReady, Status: v1.ConditionTrue, LastTransitionTime: stamp}},
+		Resources: v1.ResourceStatus{
+			Capacity:  v1.ResourceList{CPUMilli: 4000, MemoryBytes: 8 * v1.GiB, DiskBytes: 64 * v1.GiB, GPU: 2},
+			Usage:     v1.ResourceList{CPUMilli: 100, MemoryBytes: 200, DiskBytes: 300, GPU: 1},
+			Allocated: v1.ResourceList{GPU: 99}, Allocatable: v1.ResourceList{GPU: 99},
+		},
+	}
+	node, err := repo.UpdateStatus(tc, uid, 3, status)
+	verify(node, err, 4, 1)
+	if node.Status.Resources.Allocated != (v1.ResourceList{}) || node.Status.Resources.Allocatable != status.Resources.Capacity ||
+		node.Status.LastHeartbeatTime == nil || *node.Status.LastHeartbeatTime != dbTime(later) ||
+		node.Status.Conditions[0].LastTransitionTime != dbTime(stamp) || status.Conditions[0].LastTransitionTime != stamp {
+		t.Fatalf("unexpected status: %+v", node.Status)
+	}
+	again, err := repo.UpdateStatus(tc, uid, 4, status)
+	verify(again, err, 4, 1)
+	if !reflect.DeepEqual(again, node) {
+		t.Fatal("repeated status changed node")
+	}
+	spec := v1.NodeSpec{Unschedulable: true, Reserved: v1.ResourceList{CPUMilli: 500, MemoryBytes: v1.GiB, DiskBytes: 2 * v1.GiB, GPU: 3}}
+	node, err = repo.UpdateSpec(tc, uid, 4, spec)
+	verify(node, err, 5, 2)
+	if node.Spec != spec || node.Status.Resources.Allocatable != (v1.ResourceList{CPUMilli: 3500, MemoryBytes: 7 * v1.GiB, DiskBytes: 62 * v1.GiB}) {
+		t.Fatalf("reservation: %+v", node)
+	}
+	node, err = repo.UpdateSpec(tc, uid, 5, spec)
+	verify(node, err, 5, 2)
+	labels := map[string]string{"region": "cn"}
+	node, err = repo.UpdateMetadata(tc, uid, 5, labels, map[string]string{"owner": "ops"})
+	verify(node, err, 6, 2)
+	if !reflect.DeepEqual(node.Metadata.Labels, labels) || node.Metadata.Annotations["owner"] != "ops" {
+		t.Fatal(node.Metadata)
+	}
+	node, err = repo.UpdateMetadata(tc, uid, 6, nil, nil)
+	verify(node, err, 7, 2)
+	if node.Metadata.Labels == nil || len(node.Metadata.Labels) != 0 || node.Metadata.Annotations == nil || len(node.Metadata.Annotations) != 0 {
+		t.Fatal(node.Metadata)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	err = database.WithTx(ctx, pool, func(ctx context.Context) error {
+		_, err := repo.UpdateMetadata(ctx, uid, 7, nil, nil)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.GetByUID(ctx, uid)
+	if err != nil || !reflect.DeepEqual(got, node) {
+		t.Fatalf("no-op changed persisted data: %+v %v", got, err)
+	}
+
+	abort := errors.New("rollback")
+	err = database.WithTx(ctx, pool, func(ctx context.Context) error {
+		_, err := repo.UpdateSpec(ctx, uid, 7, v1.NodeSpec{})
+		if err != nil {
+			return err
+		}
+		return abort
+	})
+	if !errors.Is(err, abort) {
+		t.Fatal(err)
+	}
+	got, err = repo.GetByUID(ctx, uid)
+	if err != nil || !reflect.DeepEqual(got, node) {
+		t.Fatalf("rollback: %+v %v", got, err)
+	}
+}
+
+func TestNodeUpdateErrors(t *testing.T) {
+	ctx, pool := repositoryDatabase(t)
+	repo := NewNodeRepository(pool)
+	uid := uuid.NewV7()
+	beat := time.Now()
+	_, err := repo.Create(ctx, &v1.Node{Metadata: v1.ObjectMeta{UID: uid, Name: "node"}, Status: v1.NodeStatus{LastHeartbeatTime: &beat}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		uid  uuid.UUID
+		want error
+	}{
+		{uuid.NewV7(), ErrNotFound},
+		{uid, ErrConflict},
+	} {
+		err := database.WithTx(ctx, pool, func(ctx context.Context) error {
+			_, specErr := repo.UpdateSpec(ctx, tc.uid, 2, v1.NodeSpec{})
+			_, statusErr := repo.UpdateStatus(ctx, tc.uid, 2, v1.NodeStatus{Phase: v1.NodePending})
+			_, metaErr := repo.UpdateMetadata(ctx, tc.uid, 2, nil, nil)
+			beatErr := repo.UpdateHeartbeat(ctx, tc.uid, 2, beat)
+			for _, err := range []error{specErr, statusErr, metaErr, beatErr} {
+				if !errors.Is(err, tc.want) {
+					t.Errorf("want %v, got %v", tc.want, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = database.WithTx(ctx, pool, func(ctx context.Context) error {
+		_, err := repo.UpdateSpec(ctx, uid, 1, v1.NodeSpec{Reserved: v1.ResourceList{GPU: -1}})
+		return err
+	})
+	if !errors.Is(err, ErrConstraintViolation) {
+		t.Fatalf("invalid reservation: %v", err)
+	}
+	err = database.WithTx(ctx, pool, func(ctx context.Context) error {
+		_, err := repo.UpdateStatus(ctx, uid, 1, v1.NodeStatus{Phase: "invalid"})
+		return err
+	})
+	if !errors.Is(err, ErrConstraintViolation) {
+		t.Fatalf("invalid phase: %v", err)
+	}
+}
+
+func TestConcurrentNodeUpdates(t *testing.T) {
+	ctx, pool := repositoryDatabase(t)
+	repo := NewNodeRepository(pool)
+	uid := uuid.NewV7()
+	if _, err := repo.Create(ctx, &v1.Node{Metadata: v1.ObjectMeta{UID: uid, Name: "node"}}); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, region := range []string{"east", "west"} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = tx.Rollback(context.Background())
+				results <- ctx.Err()
+				return
+			case <-start:
+			}
+			_, err := repo.UpdateMetadata(database.ContextWithTx(ctx, tx), uid, 1, map[string]string{"region": region}, nil)
+			if err == nil {
+				err = tx.Commit(ctx)
+			} else {
+				_ = tx.Rollback(ctx)
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrConflict) {
+		t.Fatalf("expected one success and one conflict, got %v and %v", first, second)
+	}
+	node, err := repo.GetByUID(ctx, uid)
+	if err != nil || node.Metadata.ResourceVersion != 2 || node.Metadata.Generation != 1 || node.Metadata.Labels["region"] == "" {
+		t.Fatalf("unexpected concurrent result: %+v %v", node, err)
+	}
+}

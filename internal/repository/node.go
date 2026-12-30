@@ -3,7 +3,9 @@ package repository
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
+	"time"
 	"uuid"
 
 	v1 "github.com/ForbiddenR/mo-system/api/v1"
@@ -63,13 +65,9 @@ func (r *NodeRepository) Create(ctx context.Context, node *v1.Node) (*v1.Node, e
 	}
 	m, s := node.Metadata, node.Status
 	reserved, capacity, usage := node.Spec.Reserved, s.Resources.Capacity, s.Resources.Usage
-	conditions := slices.Clone(s.Conditions)
-	for i := range conditions {
-		conditions[i].LastTransitionTime = dbTime(conditions[i].LastTransitionTime)
-	}
 	return scanNode(database.Executor(ctx, r.db).QueryRow(ctx, createNodeSQL,
 		m.UID, m.Name, nonNilMap(m.Labels), nonNilMap(m.Annotations), node.Spec.Unschedulable,
-		nonNilSlice(s.Addresses), s.NodeInfo, nonNilSlice(s.Runtimes), nonNilSlice(conditions), dbTimePtr(s.LastHeartbeatTime),
+		nonNilSlice(s.Addresses), s.NodeInfo, nonNilSlice(s.Runtimes), nodeConditionsForWrite(s.Conditions), dbTimePtr(s.LastHeartbeatTime),
 		reserved.CPUMilli, reserved.MemoryBytes, reserved.DiskBytes, reserved.GPU,
 		capacity.CPUMilli, capacity.MemoryBytes, capacity.DiskBytes, capacity.GPU,
 		usage.CPUMilli, usage.MemoryBytes, usage.DiskBytes, usage.GPU,
@@ -195,4 +193,123 @@ func (r *NodeRepository) GetByUIDForUpdate(ctx context.Context, uid uuid.UUID) (
 	}
 	// At READ COMMITTED a separate statement sees allocations committed during the wait.
 	return r.GetByUID(ctx, locked)
+}
+
+func nodeConditionsForWrite(src []v1.NodeCondition) []v1.NodeCondition {
+	conditions := slices.Clone(src)
+	for i := range conditions {
+		conditions[i].LastTransitionTime = dbTime(conditions[i].LastTransitionTime)
+	}
+	return nonNilSlice(conditions)
+}
+
+// Check the version before comparing values, even for an otherwise identical update.
+func (r *NodeRepository) lockNodeVersion(ctx context.Context, uid uuid.UUID, version int64) (*v1.Node, error) {
+	node, err := r.GetByUIDForUpdate(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if node.Metadata.ResourceVersion != version {
+		return nil, ErrConflict
+	}
+	return node, nil
+}
+
+func (r *NodeRepository) updateLockedNode(ctx context.Context, node *v1.Node, query string, values ...any) (*v1.Node, error) {
+	uid := node.Metadata.UID
+	args := append([]any{uid, node.Metadata.ResourceVersion}, values...)
+	tag, err := database.Executor(ctx, r.db).Exec(ctx, query, args...)
+	if err != nil {
+		return nil, translateError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrConflict
+	}
+	return r.GetByUID(ctx, uid)
+}
+
+// UpdateSpec replaces the scheduling policy and host reservation.
+func (r *NodeRepository) UpdateSpec(ctx context.Context, uid uuid.UUID, version int64, spec v1.NodeSpec) (*v1.Node, error) {
+	node, err := r.lockNodeVersion(ctx, uid, version)
+	if err != nil || node.Spec == spec {
+		return node, err
+	}
+	const query = `UPDATE public.nodes SET
+		unschedulable = $3, reserved_cpu_milli = $4, reserved_memory_bytes = $5,
+		reserved_disk_bytes = $6, reserved_gpu = $7, generation = generation + 1,
+		resource_version = resource_version + 1, updated_at = now()
+		WHERE uid = $1 AND resource_version = $2`
+	res := spec.Reserved
+	return r.updateLockedNode(ctx, node, query, spec.Unschedulable,
+		res.CPUMilli, res.MemoryBytes, res.DiskBytes, res.GPU)
+}
+
+// UpdateStatus excludes heartbeat and derived resource accounting from the report.
+func (r *NodeRepository) UpdateStatus(ctx context.Context, uid uuid.UUID, version int64, status v1.NodeStatus) (*v1.Node, error) {
+	node, err := r.lockNodeVersion(ctx, uid, version)
+	if err != nil {
+		return nil, err
+	}
+	current := node.Status
+	conditions := nodeConditionsForWrite(status.Conditions)
+	capacity, usage := status.Resources.Capacity, status.Resources.Usage
+	if current.Phase == status.Phase && current.NodeInfo == status.NodeInfo &&
+		current.Resources.Capacity == capacity && current.Resources.Usage == usage &&
+		slices.Equal(current.Addresses, status.Addresses) &&
+		slices.Equal(current.Runtimes, status.Runtimes) &&
+		slices.Equal(current.Conditions, conditions) {
+		return node, nil
+	}
+	const query = `UPDATE public.nodes SET
+		phase = $3, addresses = $4, node_info = $5, runtimes = $6, conditions = $7,
+		capacity_cpu_milli = $8, capacity_memory_bytes = $9, capacity_disk_bytes = $10, capacity_gpu = $11,
+		usage_cpu_milli = $12, usage_memory_bytes = $13, usage_disk_bytes = $14, usage_gpu = $15,
+		resource_version = resource_version + 1, updated_at = now()
+		WHERE uid = $1 AND resource_version = $2`
+	return r.updateLockedNode(ctx, node, query, status.Phase,
+		nonNilSlice(status.Addresses), status.NodeInfo, nonNilSlice(status.Runtimes), conditions,
+		capacity.CPUMilli, capacity.MemoryBytes, capacity.DiskBytes, capacity.GPU,
+		usage.CPUMilli, usage.MemoryBytes, usage.DiskBytes, usage.GPU)
+}
+
+// UpdateMetadata replaces both maps. A nil map clears the corresponding field.
+func (r *NodeRepository) UpdateMetadata(ctx context.Context, uid uuid.UUID, version int64, labels, annotations map[string]string) (*v1.Node, error) {
+	node, err := r.lockNodeVersion(ctx, uid, version)
+	if err != nil {
+		return nil, err
+	}
+	if maps.Equal(node.Metadata.Labels, labels) && maps.Equal(node.Metadata.Annotations, annotations) {
+		return node, nil
+	}
+	const query = `UPDATE public.nodes SET labels = $3, annotations = $4,
+		resource_version = resource_version + 1, updated_at = now()
+		WHERE uid = $1 AND resource_version = $2`
+	return r.updateLockedNode(ctx, node, query, nonNilMap(labels), nonNilMap(annotations))
+}
+
+// UpdateHeartbeat advances the heartbeat without loading allocation totals.
+func (r *NodeRepository) UpdateHeartbeat(ctx context.Context, uid uuid.UUID, version int64, heartbeat time.Time) error {
+	tx, ok := database.TxFromContext(ctx)
+	if !ok {
+		return ErrTransactionRequired
+	}
+	var current int64
+	var last *time.Time
+	err := tx.QueryRow(ctx, `SELECT resource_version, last_heartbeat_time
+		FROM public.nodes WHERE uid = $1 FOR UPDATE`, uid).Scan(&current, &last)
+	if err != nil {
+		return translateError(err)
+	}
+	if current != version {
+		return ErrConflict
+	}
+	heartbeat = dbTime(heartbeat)
+	if last != nil && !heartbeat.After(*last) {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `UPDATE public.nodes SET last_heartbeat_time = $3,
+		resource_version = resource_version + 1, updated_at = now()
+		WHERE uid = $1 AND resource_version = $2
+		AND (last_heartbeat_time IS NULL OR last_heartbeat_time < $3)`, uid, version, heartbeat)
+	return translateError(err)
 }

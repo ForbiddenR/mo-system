@@ -109,6 +109,19 @@ Repository 根据所属表还原资源顶层的 `apiVersion` 和 `kind`。事件
 
 回滚至版本 0 会删除节点表及其数据。
 
+### 节点更新
+
+[NodeRepository](../internal/repository/node.go) 的四个更新方法均要求 Context 携带事务。先锁定节点，再检查调用方传入的 `resource_version`，最后比较字段。即使内容相同，旧版本也返回 `ErrConflict`。版本匹配且值未变化时不写入，版本号和更新时间保持不变。
+
+| 方法 | 写入范围 | 特殊规则 |
+| --- | --- | --- |
+| `UpdateSpec` | 禁止调度标志和宿主机预留资源 | 仅此方法递增 `generation`，可分配量由数据库重算 |
+| `UpdateStatus` | 阶段、地址、系统信息、运行时、条件、容量、实测用量 | 忽略上报的心跳、可分配量和已分配量，条件时间按 UTC 微秒精度比较 |
+| `UpdateMetadata` | 标签和注解 | 两个集合整体替换，nil 清空对应字段 |
+| `UpdateHeartbeat` | 最近心跳时间 | 仅锁定读取版本及心跳，首次写入或时间推进才更新，不查询分配账目 |
+
+实际写入都会递增 `resource_version` 并更新 `updated_at`。心跳和其他更新共用版本号。前三个方法返回完整节点，心跳仅返回错误。
+
 ### 实例表
 
 [迁移 002](../migrations/002_create_instances.sql) 创建 `public.instances`。实例名在命名空间内唯一，标记删除后仍占用名称。新实例默认为 `Pending`，`observed_generation` 从 0 开始且不能超过 `generation`。运行时、期望状态和重启策略由调用方显式提供。除 process 外均要求非空镜像引用。数据库校验 JSONB 顶层类型，运行时配置内部字段由 Go 模型校验。
